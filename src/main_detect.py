@@ -2,7 +2,7 @@
 
 필요 파일: camera.py, detectors.py, target_tracker.py, metrics.py.
 각도 계산 시 angle_controller.py, --motor 시 servo_controller.py 추가.
-기존 detectors.py의 OpenCV DNN 실행 경로를 사용하며 INT8 호환성은 모델별 확인 필요.
+OpenCV DNN / ONNX Runtime CPU 비교. INT8 호환성은 모델별 확인 필요.
 """
 import argparse
 from contextlib import ExitStack
@@ -25,6 +25,7 @@ def arguments(mode):
         root = root.parent
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--model', choices=['yunet', 'yolo'], default='yunet')
+    p.add_argument('--engine', choices=['opencv', 'onnxruntime'], default='opencv')
     p.add_argument('--model-dir', type=Path, default=root/'models')
     p.add_argument('--model-path', type=Path)
     p.add_argument('--input-size', type=int)
@@ -79,16 +80,30 @@ def arguments(mode):
 def run(mode='detect', hybrid_class=None):
     a = arguments(mode)
     cv2.setNumThreads(a.threads)
-    detector = create_detector(a.model, a.model_dir, a.input_size, a.model_path)
+    detector = create_detector(a.model, a.model_dir, a.input_size, a.model_path, engine=a.engine, threads=a.threads)
     association = TargetTracker(max_gap_seconds=a.max_gap)
     hybrid = hybrid_class(a.detect_interval, a.max_gap) if hybrid_class else None
     controller = servo = meter = None
     metadata = {k: str(v) if isinstance(v, Path) else v for k, v in vars(a).items()}
     metadata['detectors_source_sha256'] = hashlib.sha256(Path(sys.modules[create_detector.__module__].__file__).read_bytes()).hexdigest()
-    metadata.update(mode=mode, engine='OpenCV DNN (existing detectors.py)', opencv=cv2.__version__,
+    metadata.update(mode=mode, engine=a.engine, engine_version=detector.backend.version, opencv=cv2.__version__,
                     python=sys.version, numpy=np.__version__, model_bytes=a.model_path.stat().st_size,
                     model_sha256=hashlib.sha256(a.model_path.read_bytes()).hexdigest())
-    reason = 'finished'
+    metadata['prepost_version'] = 'shared_v1_yunet_opencv413_formula'
+    metadata['inference_timing_scope'] = 'CPU backend call including input handoff and output allocation'
+    metadata['source_sha256'] = {
+        name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+        for name in ('main_detect.py', 'main_tracking.py', 'metrics.py', 'camera.py', 'target_tracker.py')
+        if Path(__file__).with_name(name).is_file()
+    }
+    if a.video:
+        digest = hashlib.sha256()
+        with a.video.open('rb') as file:
+            for chunk in iter(lambda: file.read(1024*1024), b''):
+                digest.update(chunk)
+        metadata['video_sha256'] = digest.hexdigest()
+    print(f'Engine: {a.engine} {detector.backend.version} | CPU | threads={a.threads}')
+    reason = 'finished' 
     try:
         with ExitStack() as stack:
             source = Camera(width=a.width, height=a.height,
@@ -145,6 +160,7 @@ def run(mode='detect', hybrid_class=None):
                     raise RuntimeError('Frame dimensions changed.')
                 stamp = number/fps if a.video else time.monotonic()
                 detect_ms, track_ms, detections = None, 0., []
+                inference_ms = None
                 box, state, action = None, 'WAITING', 'detect'
                 processing_start = time.perf_counter()
                 do_detect = hybrid is None or hybrid.needs_detection(number, stamp)
@@ -159,6 +175,7 @@ def run(mode='detect', hybrid_class=None):
                     t = time.perf_counter()
                     detections = detector.detect(frame)
                     detect_ms = (time.perf_counter()-t)*1000
+                    inference_ms = detector.backend.last_inference_ms
                     t = time.perf_counter()
                     if hybrid:
                         box, state = hybrid.detect(detections, frame, stamp, number)
@@ -181,7 +198,7 @@ def run(mode='detect', hybrid_class=None):
                     if box is not None:
                         x1,y1,x2,y2 = map(round, box)
                         cv2.rectangle(frame, (x1,y1), (x2,y2), (0,255,0), 2)
-                    label = f'{mode} | {action} | {state} | command={command if command is not None else "off"}'
+                    label = f'{a.engine} | {mode} | {action} | {state} | command={command if command is not None else "off"}'
                     if paused:
                         label = 'PAUSED MOTOR | ' + label
                     cv2.putText(frame, label, (10,25), cv2.FONT_HERSHEY_SIMPLEX,.45,(0,255,255),1)
@@ -193,7 +210,7 @@ def run(mode='detect', hybrid_class=None):
                 coords = box if box is not None else (None,)*4
                 meter.record(frame=number, source_s=stamp if a.video else stamp-metadata.setdefault('live_start_monotonic', stamp),
                              action=action, state=state, target_available=box is not None,
-                             capture_ms=(received-start)*1000, detect_pipeline_ms=detect_ms,
+                             capture_ms=(received-start)*1000, detect_pipeline_ms=detect_ms, inference_ms=inference_ms,
                              tracker_ms=track_ms, processing_ms=processing_ms,
                              frame_to_command_ms=command_ms, loop_ms=(time.perf_counter()-start)*1000,
                              x1=coords[0], y1=coords[1], x2=coords[2], y2=coords[3], command_deg=command, paused=paused)
