@@ -19,6 +19,16 @@ from metrics import Metrics
 from camera import Camera, DEFAULT_ROTATE, DEFAULT_MIRROR
 
 
+class NoSaveMetrics:
+    """Skip result-file creation and metric recording."""
+
+    def record(self, **kwargs):
+        pass
+
+    def close(self, reason):
+        pass
+
+
 def arguments(mode):
     root = Path(__file__).resolve().parent
     if root.name == 'src':
@@ -41,6 +51,8 @@ def arguments(mode):
     p.add_argument('--max-frames', type=int, default=0)
     p.add_argument('--output-dir', type=Path, default=root/'results')
     p.add_argument('--no-display', action='store_true')
+    p.add_argument('--no-save', action='store_true',
+                   help='결과 폴더와 CSV/JSON을 생성하지 않음')
     p.add_argument('--motor', action='store_true', help='명시할 때만 모터 활성화, 최초 90도 이동')
     calibration = p.add_mutually_exclusive_group()
     calibration.add_argument('--hfov', type=float)
@@ -144,7 +156,12 @@ def run(mode='detect', hybrid_class=None):
                 print('모터 미사용 (--motor 지정 시에만 움직임)')
             if controller:
                 controller.reset(now=0. if a.video else time.monotonic())
-            meter = Metrics(a.output_dir, metadata)
+            if a.no_save:
+                meter = NoSaveMetrics()
+                print('[결과 저장] 사용 안 함')
+            else:
+                meter = Metrics(a.output_dir, metadata)
+                print('[결과 저장] 사용')
             print('q/Esc: 종료 | s: 각도 유지 | r: 대상 재선택/재개')
             number, paused = 0, False
             pending = first if a.video else None
