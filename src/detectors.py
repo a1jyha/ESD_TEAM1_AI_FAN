@@ -88,63 +88,119 @@ def restore_box(box, transform, frame_shape):
     return x1, y1, x2, y2
 
 
+class InferenceBackend:
+    """CPU backend. Timing includes input handoff and output allocation, not blob creation."""
+    def __init__(self, model_path, input_size, engine="opencv", threads=4):
+        self.engine = engine
+        self.last_inference_ms = None
+        if engine == "opencv":
+            self.net = cv2.dnn.readNetFromONNX(model_path)
+            self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+            self.net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+            self.output_names = list(self.net.getUnconnectedOutLayersNames())
+            self.version = cv2.__version__
+        elif engine == "onnxruntime":
+            try:
+                import onnxruntime as ort
+            except ImportError as error:
+                raise RuntimeError("Install with: python -m pip install onnxruntime") from error
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = int(threads)
+            options.inter_op_num_threads = 1
+            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            self.session = ort.InferenceSession(
+                model_path, sess_options=options, providers=["CPUExecutionProvider"])
+            inputs = self.session.get_inputs()
+            if len(inputs) != 1 or inputs[0].type != "tensor(float)":
+                raise RuntimeError("Expected one float32 image input.")
+            inp = inputs[0]
+            expected = [1, 3, input_size, input_size]
+            if len(inp.shape) != 4 or any(
+                isinstance(d, int) and d != e for d, e in zip(inp.shape, expected)
+            ):
+                raise ValueError(f"Model input {inp.shape} does not match {expected}")
+            self.input_name = inp.name
+            self.output_names = [o.name for o in self.session.get_outputs()]
+            self.version = ort.__version__
+        else:
+            raise ValueError("engine must be opencv or onnxruntime")
+
+    def forward(self, blob):
+        start = perf_counter()
+        if self.engine == "opencv":
+            self.net.setInput(blob)
+            values = self.net.forward(self.output_names)
+        else:
+            values = self.session.run(self.output_names, {self.input_name: blob})
+        self.last_inference_ms = (perf_counter() - start) * 1000
+        return dict(zip(self.output_names, values))
+
+
 class YuNetDetector:
-    def __init__(
-        self,
-        model_path,
-        input_size=320,
-        score_threshold=0.7,
-        nms_threshold=0.3,
-        top_k=5000,
-    ):
-        model_path = check_model_file(model_path)
+    """Shared preprocessing/decoder for both engines; 12-output YuNet layout.
+
+    Formula/NMS convention follows OpenCV 4.13 face_detect.cpp.
+    Landmarks are requested but not decoded: this application uses boxes only.
+    """
+    def __init__(self, model_path, input_size=320, score_threshold=0.7,
+                 nms_threshold=0.3, top_k=5000, engine="opencv", threads=4):
         self.input_size = int(input_size)
-
-        if not hasattr(cv2, "FaceDetectorYN_create"):
-            raise RuntimeError(
-                f"FaceDetectorYN is unavailable in OpenCV {cv2.__version__}"
-            )
-
-        self.detector = cv2.FaceDetectorYN_create(
-            model_path,
-            "",
-            (self.input_size, self.input_size),
-            score_threshold,
-            nms_threshold,
-            top_k,
-        )
+        self.score_threshold = float(score_threshold)
+        self.nms_threshold = float(nms_threshold)
+        self.top_k = int(top_k)
+        self.backend = InferenceBackend(check_model_file(model_path), self.input_size,
+                                        engine, threads)
+        required = {f"{kind}_{stride}" for kind in ("cls", "obj", "bbox", "kps")
+                    for stride in (8, 16, 32)}
+        if not required.issubset(self.backend.output_names):
+            raise RuntimeError(f"Unsupported YuNet outputs: {self.backend.output_names}")
 
     def detect(self, frame):
         image, transform = letterbox(frame, self.input_size)
-
-        self.detector.setInputSize(
-            (self.input_size, self.input_size)
-        )
-        _, faces = self.detector.detect(image)
-
+        # YuNet: BGR, values 0..255; unlike YOLO, no RGB swap or /255.
+        blob = cv2.dnn.blobFromImage(image, scalefactor=1.0, swapRB=False, crop=False)
+        outputs = self.backend.forward(blob)
+        boxes, scores = [], []
+        for stride in (8, 16, 32):
+            side = self.input_size // stride
+            cls = np.asarray(outputs[f"cls_{stride}"]).reshape(-1)
+            obj = np.asarray(outputs[f"obj_{stride}"]).reshape(-1)
+            raw = np.asarray(outputs[f"bbox_{stride}"]).reshape(-1, 4)
+            if len(cls) != side*side or len(obj) != len(cls) or len(raw) != len(cls):
+                raise RuntimeError(f"YuNet output shape mismatch at stride {stride}")
+            confidence = np.sqrt(np.clip(cls, 0, 1) * np.clip(obj, 0, 1))
+            selected = np.flatnonzero(np.isfinite(confidence)
+                                     & (confidence >= self.score_threshold)
+                                     & np.isfinite(raw).all(axis=1))
+            for idx in selected:
+                dx, dy, logw, logh = raw[idx]
+                cx = np.float32((idx % side + float(dx)) * stride)
+                cy = np.float32((idx // side + float(dy)) * stride)
+                with np.errstate(over="ignore"):
+                    width = np.float32(np.exp(float(logw)) * stride)
+                    height = np.float32(np.exp(float(logh)) * stride)
+                if not np.isfinite([width, height]).all() or min(width, height) <= 0:
+                    continue
+                boxes.append([float(np.float32(cx-width/2)), float(np.float32(cy-height/2)),
+                              float(width), float(height)])
+                scores.append(float(confidence[idx]))
+        if not boxes:
+            return []
+        if len(boxes) == 1:
+            keep = [0]
+        else:
+            # FaceDetectorYN uses truncated integer boxes for NMS only.
+            nms_boxes = [[int(v) for v in box] for box in boxes]
+            keep = np.asarray(cv2.dnn.NMSBoxes(
+                nms_boxes, scores, self.score_threshold, self.nms_threshold,
+                eta=1.0, top_k=self.top_k)).reshape(-1)
         detections = []
-
-        if faces is None:
-            return detections
-
-        for face in faces:
-            x, y, width, height = map(float, face[:4])
-
-            box = restore_box(
-                (x, y, x + width, y + height),
-                transform,
-                frame.shape,
-            )
-
-            if box is None:
-                continue
-
-            detections.append({
-                "bbox": box,
-                "score": float(face[14]),
-                "label": "face",
-            })
-
+        for index in keep:
+            x, y, w, h = boxes[int(index)]
+            box = restore_box((x, y, x+w, y+h), transform, frame.shape)
+            if box is not None:
+                detections.append({"bbox": box, "score": scores[int(index)], "label": "face"})
         return detections
 
 
@@ -164,17 +220,16 @@ class YOLOONNXDetector:
         conf_threshold=0.35,
         nms_threshold=0.45,
         person_class_id=0,
+        engine="opencv",
+        threads=4,
     ):
         model_path = check_model_file(model_path)
-
-        self.net = cv2.dnn.readNetFromONNX(model_path)
-        self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
-        self.net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
 
         self.input_size = int(input_size)
         self.conf_threshold = float(conf_threshold)
         self.nms_threshold = float(nms_threshold)
         self.person_class_id = int(person_class_id)
+        self.backend = InferenceBackend(model_path, self.input_size, engine, threads)
 
         if not 0 <= self.person_class_id < 80:
             raise ValueError("person_class_id must be between 0 and 79.")
@@ -190,18 +245,10 @@ class YOLOONNXDetector:
             crop=False,
         )
 
-        self.net.setInput(blob)
-
-        outputs = self.net.forward(
-            self.net.getUnconnectedOutLayersNames()
-        )
-
+        outputs = self.backend.forward(blob)
         if len(outputs) != 1:
-            raise RuntimeError(
-                f"Expected one YOLO output, got {len(outputs)}."
-            )
-
-        output = np.asarray(outputs[0])
+            raise RuntimeError(f"Expected one YOLO output, got {len(outputs)}")
+        output = np.asarray(next(iter(outputs.values())))
 
         if output.ndim != 3 or output.shape[0] != 1:
             raise RuntimeError(
@@ -280,18 +327,21 @@ class YOLOONNXDetector:
         return detections
 
 
-def create_detector(name, model_dir, input_size, model_path=None):
+def create_detector(name, model_dir, input_size, model_path=None, engine="opencv", threads=4):
+    if input_size <= 0 or input_size % 32 or threads < 1:
+        raise ValueError("input_size must be a positive multiple of 32; threads >= 1")
+    cv2.setNumThreads(threads)
     model_dir = Path(model_dir)
 
     if name == "yunet":
         path = model_path or (
             model_dir / "face_detection_yunet_2026may.onnx"
         )
-        return YuNetDetector(path, input_size=input_size)
+        return YuNetDetector(path, input_size=input_size, engine=engine, threads=threads)
 
     if name == "yolo":
         path = model_path or (model_dir / "yolo11n.onnx")
-        return YOLOONNXDetector(path, input_size=input_size)
+        return YOLOONNXDetector(path, input_size=input_size, engine=engine, threads=threads)
 
     raise ValueError("Model must be 'yunet' or 'yolo'.")
 
@@ -393,6 +443,8 @@ def main():
         default=None,
         help="Square model input size",
     )
+    parser.add_argument("--engine", choices=["opencv", "onnxruntime"], default="opencv")
+    parser.add_argument("--threads", type=int, default=4)
     args = parser.parse_args()
 
     input_size = args.input_size
@@ -413,6 +465,7 @@ def main():
         args.model_dir,
         input_size,
         args.model_path,
+        engine=args.engine, threads=args.threads,
     )
 
     print("Checking model inference...", flush=True)
