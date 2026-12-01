@@ -1,1 +1,76 @@
+python - <<'PY'
+from pathlib import Path
+import numpy as np
+import onnxruntime as ort
 
+print("ONNX Runtime 버전:", ort.__version__)
+print("사용 가능한 실행 장치:", ort.get_available_providers())
+
+models = [
+    ("YuNet", Path("models/yunet_192.onnx")),
+    ("YOLO", Path("models/yolo11n.onnx")),
+]
+
+for name, path in models:
+    print(f"\n===== {name}: {path} =====")
+
+    try:
+        if not path.is_file():
+            raise FileNotFoundError(f"모델 파일이 없습니다: {path}")
+
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 4
+        options.inter_op_num_threads = 1
+        options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+
+        session = ort.InferenceSession(
+            str(path),
+            sess_options=options,
+            providers=["CPUExecutionProvider"],
+        )
+
+        inputs = session.get_inputs()
+
+        for item in inputs:
+            print("입력:", item.name, item.shape, item.type)
+
+        for item in session.get_outputs():
+            print("출력:", item.name, item.shape, item.type)
+
+        if len(inputs) != 1:
+            raise RuntimeError("입력이 여러 개입니다. 입력 구조 확인이 필요합니다.")
+
+        inp = inputs[0]
+        test_shape = (1, 3, 192, 192)
+
+        if len(inp.shape) != 4:
+            raise RuntimeError("예상한 4차원 영상 입력 구조가 아닙니다.")
+
+        for declared, actual in zip(inp.shape, test_shape):
+            if isinstance(declared, int) and declared != actual:
+                raise RuntimeError(
+                    f"모델 입력 {inp.shape}이 테스트 입력 {test_shape}과 다릅니다."
+                )
+
+        if inp.type != "tensor(float)":
+            raise RuntimeError(
+                f"입력 자료형이 {inp.type}입니다. 별도 처리가 필요합니다."
+            )
+
+        dummy = np.zeros(test_shape, dtype=np.float32)
+        outputs = session.run(None, {inp.name: dummy})
+
+        for info, value in zip(session.get_outputs(), outputs):
+            print(
+                "실제 출력:",
+                info.name,
+                "shape =", value.shape,
+                "dtype =", value.dtype,
+                "모든 값 유한 =", bool(np.isfinite(value).all()),
+            )
+
+        print(f"[성공] {name} ONNX Runtime 추론 완료")
+
+    except Exception as error:
+        print(f"[실패] {type(error).__name__}: {error}")
+PY
