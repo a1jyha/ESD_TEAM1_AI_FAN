@@ -20,7 +20,7 @@ def percentile(values, q):
 
 class Metrics:
     FIELDS = ['frame', 'source_s', 'action', 'state', 'target_available',
-              'capture_ms', 'detect_pipeline_ms', 'tracker_ms',
+              'capture_ms', 'detect_pipeline_ms', 'inference_ms', 'tracker_ms',
               'processing_ms', 'frame_to_command_ms', 'loop_ms',
               'x1', 'y1', 'x2', 'y2', 'command_deg', 'paused',
               'rss_mib', 'cpu_sample_percent']
@@ -38,7 +38,7 @@ class Metrics:
         self.process.cpu_percent(None)
         self.last_sample = self.start
         self.count = self.available = self.detect_count = 0
-        self.times = {k: [] for k in ('detect_pipeline_ms', 'tracker_ms',
+        self.times = {k: [] for k in ('detect_pipeline_ms', 'inference_ms', 'tracker_ms',
                                       'processing_ms', 'frame_to_command_ms', 'loop_ms')}
         self.rss = []
         self.closed = False
@@ -82,6 +82,7 @@ class Metrics:
                   'rss_max_sampled_mib': max(self.rss) if self.rss else None,
                   'timings': stats,
                   'notes': ['detect_pipeline_ms includes detector preprocessing and postprocessing.',
+                            'inference_ms includes backend input handoff/output allocation, excludes preprocessing/postprocessing; detection frames only.',
                             'CPU: 100 percent means one logical core; may exceed 100.',
                             'target_available_fraction is NOT accuracy or identity tracking success.',
                             'frame_to_command_ms starts after frame delivery, excludes sensor/buffer age and mechanical movement.',
