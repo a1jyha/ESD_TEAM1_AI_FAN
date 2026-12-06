@@ -19,3 +19,12 @@ pgrep -a pigpiod
 ```bash
 sudo pigpiod -l
 ```
+# main 스크립트 실행 방법
+### main_detect.py 실행 방법
+```bash
+python main_detect.py --engine opencv --model yunet --model-path models/yunet_192.onnx --input-size 192 --motor --hfov 60 --no-save
+```
+### main_tracking.py 실행 방법
+```bash
+python main_tracking.py --engine opencv --model yolo --model-path models/yolo11n.onnx --input-size 192 --detect-interval 1 --motor --hfov 60 --deadband 0.2 --no-save
+```
