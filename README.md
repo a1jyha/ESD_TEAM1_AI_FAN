@@ -28,3 +28,8 @@ python main_detect.py --engine opencv --model yunet --model-path models/yunet_19
 ```bash
 python main_tracking.py --engine opencv --model yolo --model-path models/yolo11n.onnx --input-size 192 --detect-interval 1 --motor --hfov 60 --deadband 0.2 --no-save
 ```
+### main_tracking.py 실행 방법
+아래의 터미널 코드를 작성 후, mode를 선택한다. (1: , 2: )
+```bash
+python main.py
+```
