@@ -29,7 +29,9 @@ python main_detect.py --engine opencv --model yunet --model-path models/yunet_19
 python main_tracking.py --engine opencv --model yolo --model-path models/yolo11n.onnx --input-size 192 --detect-interval 1 --motor --hfov 60 --deadband 0.2 --no-save
 ```
 ### main_tracking.py 실행 방법
-아래의 터미널 코드를 작성 후, mode를 선택한다. (1: , 2: )
+아래의 터미널 코드를 작성 후, mode를 선택한다.
+1: YuNet / 얼굴 / 192 / 매 프레임 검출 / 데드밴드 1도
+2: YOLO / 사람 / 192 / 검출+추적(간격 3) / 데드밴드 0.2도)
 ```bash
 python main.py
 ```
